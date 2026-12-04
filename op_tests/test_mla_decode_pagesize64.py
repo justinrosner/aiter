@@ -34,7 +34,7 @@ import torch
 import aiter
 import aiter.mla
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.mla import mla_decode_fwd_qh128_asm
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -797,7 +797,15 @@ def main():
         action="store_true",
         help="Select QH64/QH128 shuffled cases; QH128 also selects it in auto mode.",
     )
+    parser.add_argument(
+        "--backend",
+        choices=["asm", "flydsl"],
+        default="asm",
+        help="flydsl routes nhead=8 FP8 page64 qlen1 stage 1 to the FlyDSL kernel "
+        "(sets AITER_MLA_DECODE_QH8_FLYDSL=1); other cases keep their default backend",
+    )
     args = parser.parse_args()
+    os.environ["AITER_MLA_DECODE_QH8_FLYDSL"] = "1" if args.backend == "flydsl" else "0"
     if args.kv_shuffled:
         if args.kv_layout == "token_major":
             parser.error("--kv-shuffled conflicts with --kv-layout token_major")
@@ -1386,6 +1394,280 @@ class TestMlaV3Unified:
         )
         assert torch.isfinite(out).all()
         torch.testing.assert_close(out, ref, atol=0.06, rtol=0.06)
+
+
+def _qh8_inputs(lengths, *, unit_scales=False, seed=20261202):
+    """Variable-length nhead=8 FP8 page64 decode inputs (one token per sequence).
+
+    Each sequence's pages come from _make_mla_mi400_kv_case (scattered physical pages,
+    NaN-poisoned tail of the last page); sequences are concatenated with their page ids
+    offset, so kv_indptr is a genuine variable-length page CSR.
+    """
+    torch.manual_seed(seed)
+    device = torch.device("cuda")
+    batch = len(lengths)
+    q_ref = (torch.randn(batch, 8, 576, device=device) * 0.25).to(dtypes.fp8)
+    q = _make_mla_mi400_q_case(
+        q_fp8=q_ref,
+        batch=batch,
+        decode_qlen=1,
+        nhead=8,
+        qk_head_dim=576,
+        v_head_dim=512,
+    )
+    kvs, refs, per_seq, indices, page_counts = [], [], [], [], []
+    page_base = 0
+    for length in lengths:
+        npb = (length + 63) // 64
+        kv, kv_ref, idx = _make_mla_mi400_kv_case(
+            kv_buffer_bf16=torch.randn(
+                max(npb, 1) * 64, 1, 576, dtype=torch.bfloat16, device=device
+            )
+            * 0.25,
+            batch=1,
+            ctx_lens=length,
+            qk_head_dim=576,
+            v_head_dim=512,
+            page_indices_oob=0,
+        )
+        if npb:
+            kvs.append(kv)
+            refs.append(kv_ref)
+            per_seq.append((kv_ref, idx[:npb].clone()))
+            indices.append(idx[:npb] + page_base)
+            page_base += kv.size(0)
+        else:
+            per_seq.append((None, None))
+        page_counts.append(npb)
+    kv_indptr = torch.zeros(batch + 1, dtype=torch.int32, device=device)
+    kv_indptr[1:] = torch.cumsum(
+        torch.tensor(page_counts, dtype=torch.int32, device=device), 0
+    )
+    # Four out-of-range padding entries after the valid pages, as the page table allows.
+    indices.append(torch.full((4,), -1, dtype=torch.int32, device=device))
+    q_scale, kv_scale = _make_scales(batch, device, enabled=not unit_scales)
+    return dict(
+        lengths=list(lengths),
+        q=q,
+        q_ref=q_ref,
+        kv=(
+            torch.cat(kvs)
+            if kvs
+            else torch.zeros(1, 64, 1, 576, dtype=dtypes.fp8, device=device)
+        ),
+        kv_indices=torch.cat(indices).to(torch.int32),
+        kv_indptr=kv_indptr,
+        kv_last_page_lens=torch.tensor(
+            [(n % 64 or 64) if n else 0 for n in lengths],
+            dtype=torch.int32,
+            device=device,
+        ),
+        qo_indptr=torch.arange(batch + 1, dtype=torch.int32, device=device),
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        per_seq=per_seq,
+    )
+
+
+def _qh8_reference(inp):
+    outs = []
+    for b, length in enumerate(inp["lengths"]):
+        kv_ref, idx = inp["per_seq"][b]
+        if not length:
+            outs.append(torch.zeros(1, 8, 512, dtype=torch.bfloat16, device="cuda"))
+            continue
+        case = dict(
+            num_pages_per_batch=(length + 63) // 64,
+            q_scale=inp["q_scale"],
+            kv_scale=inp["kv_scale"],
+        )
+        outs.append(
+            _ref_mla_mi400(
+                case, inp["q_ref"][b : b + 1], kv_ref, idx, 1, length, 1, 1, 576, 512, 1
+            )
+        )
+    return torch.cat(outs)
+
+
+def _qh8_decode(inp, splits, out=None):
+    batch = len(inp["lengths"])
+    if out is None:
+        out = torch.full(
+            (batch, 8, 512), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+    aiter.mla.mla_decode_fwd(
+        inp["q"],
+        inp["kv"],
+        out,
+        inp["qo_indptr"],
+        inp["kv_indptr"],
+        inp["kv_indices"],
+        inp["kv_last_page_lens"],
+        1,
+        page_size=64,
+        num_kv_splits=splits,
+        num_kv_splits_indptr=(
+            None
+            if splits is None
+            else torch.arange(batch + 1, dtype=torch.int32, device="cuda") * splits
+        ),
+        q_scale=inp["q_scale"],
+        kv_scale=inp["kv_scale"],
+    )
+    return out
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_gfx_runtime() != "gfx1250",
+    reason="requires gfx1250",
+)
+class TestMlaQh8FlyDSL:
+    """FlyDSL stage 1 for nhead=8 FP8 page64 qlen1 (AITER_MLA_DECODE_QH8_FLYDSL=1)."""
+
+    @pytest.fixture(autouse=True)
+    def _flydsl_on(self, monkeypatch):
+        import aiter.ops.flydsl.mla_kernels as mk
+
+        monkeypatch.setenv("AITER_MLA_DECODE_QH8_FLYDSL", "1")
+        os.environ.setdefault(
+            "AITER_ASM_DIR", str(Path(__file__).resolve().parents[1] / "hsa")
+        )
+        calls = []
+        real = mk.flydsl_mla_qh8_pagesize64_fp8_fp8
+
+        def spy(*args, **kwargs):
+            calls.append(args[-1])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(mk, "flydsl_mla_qh8_pagesize64_fp8_fp8", spy)
+        self.calls = calls
+
+    @pytest.mark.parametrize("batch", [1, 2, 7])
+    @pytest.mark.parametrize("splits", [1, 2, 3, 4, None])
+    @pytest.mark.parametrize(
+        "ctx_len", [1, 63, 64, 65, 127, 128, 129, 321, 640, 641, 4097]
+    )
+    def test_reference_uniform(self, batch, splits, ctx_len):
+        inp = _qh8_inputs([ctx_len] * batch)
+        out = _qh8_decode(inp, splits)
+        assert self.calls, "FlyDSL qh8 stage 1 was not dispatched"
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, _qh8_reference(inp), atol=0.06, rtol=0.06)
+
+    @pytest.mark.parametrize("splits", [1, 3, None])
+    @pytest.mark.parametrize("unit_scales", [False, True])
+    def test_reference_varlen_and_empty(self, splits, unit_scales):
+        inp = _qh8_inputs(
+            [0, 1, 129, 640, 641, 777, 2049, 32769], unit_scales=unit_scales
+        )
+        out = _qh8_decode(inp, splits)
+        assert self.calls
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, _qh8_reference(inp), atol=0.06, rtol=0.06)
+
+    @pytest.mark.parametrize("splits", [2, 3, 4])
+    def test_stage1_contract_matches_asm(self, splits):
+        from aiter.ops.flydsl.mla_kernels import flydsl_mla_qh8_pagesize64_fp8_fp8
+
+        inp = _qh8_inputs([65, 129, 640, 1000, 4097])
+        batch = len(inp["lengths"])
+        sm_scale = 1.0 / 576**0.5
+        results = {}
+        for name in ("asm", "flydsl"):
+            part = torch.full(
+                (batch, splits, 8, 512),
+                float("nan"),
+                dtype=torch.float32,
+                device="cuda",
+            )
+            lse = torch.full(
+                (batch, splits, 8, 1), float("nan"), dtype=torch.float32, device="cuda"
+            )
+            valid = torch.full((batch,), splits, dtype=torch.int32, device="cuda")
+            o = torch.empty((batch, 8, 512), dtype=torch.bfloat16, device="cuda")
+            if name == "asm":
+                aiter.mla_decode_stage1_asm_fwd(
+                    inp["q"],
+                    inp["kv"],
+                    inp["qo_indptr"],
+                    inp["kv_indptr"],
+                    inp["kv_indices"],
+                    inp["kv_last_page_lens"],
+                    torch.arange(batch + 1, dtype=torch.int32, device="cuda") * splits,
+                    None,
+                    None,
+                    None,
+                    1,
+                    64,
+                    1,
+                    sm_scale,
+                    part,
+                    lse,
+                    o,
+                    None,
+                    inp["q_scale"],
+                    inp["kv_scale"],
+                    None,
+                    1,
+                    0,
+                    valid,
+                    1,
+                    True,
+                    kv_shuffled=0,
+                    kv_indptr_is_token_level=False,
+                )
+            else:
+                flydsl_mla_qh8_pagesize64_fp8_fp8(
+                    part,
+                    lse,
+                    inp["q"],
+                    inp["kv"],
+                    inp["kv_indptr"],
+                    inp["kv_indices"],
+                    inp["kv_last_page_lens"],
+                    inp["qo_indptr"],
+                    valid,
+                    inp["q_scale"],
+                    inp["kv_scale"],
+                    sm_scale,
+                    splits,
+                )
+            torch.cuda.synchronize()
+            results[name] = (part, lse, valid)
+        assert torch.equal(results["asm"][2], results["flydsl"][2])
+        for b, n_valid in enumerate(results["asm"][2].tolist()):
+            for name in ("asm", "flydsl"):
+                assert torch.isfinite(results[name][0][b, :n_valid]).all(), name
+            torch.testing.assert_close(
+                results["flydsl"][0][b, :n_valid],
+                results["asm"][0][b, :n_valid],
+                atol=0.06,
+                rtol=0.06,
+            )
+            torch.testing.assert_close(
+                results["flydsl"][1][b, :n_valid],
+                results["asm"][1][b, :n_valid],
+                atol=0.05,
+                rtol=0.0,
+            )
+
+    @pytest.mark.parametrize("splits", [1, 3])
+    def test_graph_replay_matches_eager(self, splits):
+        inp = _qh8_inputs([700, 4097, 129])
+        eager = _qh8_decode(inp, splits).clone()
+        out = torch.full_like(eager, float("nan"))
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            _qh8_decode(inp, splits, out)  # warm-up outside capture (compiles)
+            out.fill_(float("nan"))
+            with torch.cuda.graph(graph, stream=stream):
+                _qh8_decode(inp, splits, out)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
 
 
 def _make_qh64_case(

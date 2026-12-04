@@ -16,7 +16,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
@@ -111,6 +111,24 @@ def _flydsl_mla_reduce_enabled() -> bool:
 
     class _Env(EnvManager):
         enabled = OptBool(False, env_var="AITER_MLA_REDUCE_FLYDSL")
+
+    return bool(_Env().enabled)
+
+
+def _flydsl_mla_qh8_enabled() -> bool:
+    """Opt-in gate for the FlyDSL H8 page64 FP8 decode stage 1.
+
+    Default behavior is unchanged: ``mla_decode_fwd`` runs the ASM qh8 kernel. Set
+    ``AITER_MLA_DECODE_QH8_FLYDSL=1`` to run
+    :func:`aiter.ops.flydsl.mla_kernels.flydsl_mla_qh8_pagesize64_fp8_fp8` instead for
+    gfx1250, nhead 8, qlen 1, page size 64, FP8 Q/KV, token-major page KV without context
+    parallelism. It has the same contract as the ASM kernel, so stage 2 is unchanged.
+    Not memoized, so the env var can be toggled at runtime.
+    """
+    from flydsl.utils.env import EnvManager, OptBool
+
+    class _Env(EnvManager):
+        enabled = OptBool(False, env_var="AITER_MLA_DECODE_QH8_FLYDSL")
 
     return bool(_Env().enabled)
 
@@ -1431,37 +1449,73 @@ def mla_decode_fwd(
         )
         use_valid_split_count_reduce = int(num_kv_splits > 1)
 
-        require_gfx1250_asm("mla_decode_stage1_asm_fwd")
-        aiter.mla_decode_stage1_asm_fwd(
-            q,
-            kv_buffer,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-            kv_last_page_lens,
-            num_kv_splits_indptr,
-            None,
-            None,
-            None,
-            max_seqlen_q,
-            page_size,
-            nhead_kv,
-            sm_scale,
-            logits,
-            attn_lse,
-            o,
-            final_lse,
-            q_scale,
-            kv_scale,
-            g_kv_indptr,
-            cp_world_size,
-            cp_rank,
-            valid_split_count,
-            use_valid_split_count_reduce,
-            causal,
-            kv_shuffled=kv_shuffled_flag,
-            kv_indptr_is_token_level=kv_indptr_is_token_level,
+        use_flydsl_qh8 = (
+            nhead == 8
+            and max_seqlen_q == 1
+            and page_size == 64
+            and q.dtype == dtypes.fp8
+            and kv_buffer.dtype == dtypes.fp8
+            and not kv_shuffled_flag
+            and not kv_indptr_is_token_level
+            and g_kv_indptr is None
+            and cp_world_size == 1
+            and not fp32_single_split_lse
+            and q.stride(1) == 768
+            and get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
+            and _flydsl_mla_qh8_enabled()
         )
+        if use_flydsl_qh8:
+            from aiter.ops.flydsl.mla_kernels import flydsl_mla_qh8_pagesize64_fp8_fp8
+
+            # Same contract as the ASM kernel below: same logits / attn_lse / o /
+            # valid_split_count, so the stage-2 path is unchanged.
+            flydsl_mla_qh8_pagesize64_fp8_fp8(
+                logits,
+                attn_lse,
+                q,
+                kv_buffer,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                qo_indptr,
+                valid_split_count,
+                q_scale,
+                kv_scale,
+                sm_scale,
+                num_kv_splits,
+            )
+        else:
+            require_gfx1250_asm("mla_decode_stage1_asm_fwd")
+            aiter.mla_decode_stage1_asm_fwd(
+                q,
+                kv_buffer,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                num_kv_splits_indptr,
+                None,
+                None,
+                None,
+                max_seqlen_q,
+                page_size,
+                nhead_kv,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                final_lse,
+                q_scale,
+                kv_scale,
+                g_kv_indptr,
+                cp_world_size,
+                cp_rank,
+                valid_split_count,
+                use_valid_split_count_reduce,
+                causal,
+                kv_shuffled=kv_shuffled_flag,
+                kv_indptr_is_token_level=kv_indptr_is_token_level,
+            )
 
         if (
             num_kv_splits == 1

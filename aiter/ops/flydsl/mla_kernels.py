@@ -14,6 +14,7 @@ __all__ = [
     "flydsl_mla_pagesize1_bf16_bf16",
     "flydsl_mla_pagesize1_fp8_fp8",
     "flydsl_mla_pagesize64_fp8_fp8",
+    "flydsl_mla_qh8_pagesize64_fp8_fp8",
 ]
 
 _PAGESIZE1_NUM_Q_HEADS = (16, 32, 64, 96, 128)
@@ -462,6 +463,154 @@ def flydsl_mla_pagesize64_fp8_fp8(
         stream,
         specialization_key=int(num_splits == 1),
     )
+
+
+_QH8_NUM_HEADS = 8
+_QH8_Q_HEAD_STRIDE = 768  # [nope 512 | rope 64 | pad 192] FP8 bytes per head
+
+
+def _validate_qh8_pagesize64_inputs(
+    out,
+    lse,
+    q,
+    kv_buffer,
+    kv_indptr,
+    kv_page_indices,
+    kv_last_page_lens,
+    qo_indptr,
+    valid_split_count,
+    q_scale,
+    kv_scale,
+    num_splits,
+):
+    arch = str(get_rocm_arch()).split(":")[0]
+    _require_runtime(
+        arch in ("gfx1250", "gfx1250-strict"),
+        f"expected gfx1250, got {arch or 'unknown'}",
+    )
+    fp8 = torch.float8_e4m3fn
+    _require(num_splits >= 1, f"num_splits must be >= 1, got {num_splits}")
+    batch = qo_indptr.numel() - 1
+    _require(q.dtype == fp8, f"q: expected {fp8}, got {q.dtype}")
+    _require(
+        q.dim() == 3 and q.size(1) == _QH8_NUM_HEADS and q.size(2) >= 576,
+        f"q: expected [total_s, {_QH8_NUM_HEADS}, >=576], got {list(q.shape)}",
+    )
+    _require(
+        q.stride(2) == 1
+        and q.stride(1) == _QH8_Q_HEAD_STRIDE
+        and q.stride(0) == _QH8_NUM_HEADS * _QH8_Q_HEAD_STRIDE,
+        f"q: expected strides ({_QH8_NUM_HEADS * _QH8_Q_HEAD_STRIDE}, "
+        f"{_QH8_Q_HEAD_STRIDE}, 1), got {q.stride()}",
+    )
+    total_s = q.size(0)
+    _require(total_s == batch, f"qlen 1 only: q has {total_s} rows for batch {batch}")
+    _require(
+        kv_buffer.dtype == fp8
+        and kv_buffer.is_contiguous()
+        and kv_buffer.numel() % (64 * 576) == 0,
+        "kv_buffer: expected contiguous FP8 page64 pages of 64 x 576",
+    )
+    for name, tensor, shape in (
+        ("kv_indptr", kv_indptr, (batch + 1,)),
+        ("kv_page_indices", kv_page_indices, None),
+        ("kv_last_page_lens", kv_last_page_lens, (batch,)),
+        ("qo_indptr", qo_indptr, (batch + 1,)),
+        ("valid_split_count", valid_split_count, (batch,)),
+    ):
+        _require_layout(name, tensor, torch.int32, shape)
+    _require_layout("q_scale", q_scale.reshape(-1)[:1], torch.float32)
+    _require_layout("kv_scale", kv_scale.reshape(-1)[:1], torch.float32)
+    if num_splits == 1:
+        _require_layout(
+            "out",
+            out.reshape(total_s, _QH8_NUM_HEADS, 512),
+            torch.bfloat16,
+            (total_s, _QH8_NUM_HEADS, 512),
+        )
+    else:
+        _require_layout(
+            "out", out, torch.float32, (total_s, num_splits, _QH8_NUM_HEADS, 512)
+        )
+    _require_layout("lse", lse, torch.float32, (total_s, num_splits, _QH8_NUM_HEADS, 1))
+    return batch
+
+
+def flydsl_mla_qh8_pagesize64_fp8_fp8(
+    out,
+    lse,
+    q,
+    kv_buffer,
+    kv_indptr,
+    kv_page_indices,
+    kv_last_page_lens,
+    qo_indptr,
+    valid_split_count,
+    q_scale,
+    kv_scale,
+    softmax_scale,
+    num_splits,
+    *,
+    stream=None,
+):
+    """MLA decode stage 1, gfx1250: 8 query heads, FP8 Q/KV, page size 64, qlen 1.
+
+    Drop-in for the ASM qh8 kernel used by :func:`aiter.mla_decode_fwd` (same inputs, same
+    round-robin 128-token split ownership, same outputs), so the existing stage-2 reducer applies.
+
+    * ``q``: ``[total_s, 8, 576]`` FP8 view with a 768-byte head stride.
+    * ``kv_buffer``: page-segmented FP8 pages ``[64 x 512 nope | 64 x 64 rope]``.
+    * ``kv_indptr`` / ``kv_page_indices`` / ``kv_last_page_lens``: page-level CSR.
+    * ``num_splits == 1``: ``out`` is the final BF16 ``[total_s, 8, 512]`` (any view of it);
+      otherwise FP32 partials ``[total_s, num_splits, 8, 512]``.
+    * ``lse``: natural-log LSE ``[total_s, num_splits, 8, 1]``.
+    * ``valid_split_count``: written with ``min(ceil(seq_len / 128), num_splits)`` when
+      ``num_splits > 1``.
+    """
+    batch = _validate_qh8_pagesize64_inputs(
+        out,
+        lse,
+        q,
+        kv_buffer,
+        kv_indptr,
+        kv_page_indices,
+        kv_last_page_lens,
+        qo_indptr,
+        valid_split_count,
+        q_scale,
+        kv_scale,
+        num_splits,
+    )
+    from .kernels.mla_gfx1250.mla_qh8_pagesize64_fp8_fp8 import (
+        launch_mla_qh8_pagesize64_fp8_fp8,
+    )
+
+    if stream is None:
+        stream = torch.cuda.current_stream(q.device)
+    nosplit = int(num_splits == 1)
+    _run_compiled(
+        launch_mla_qh8_pagesize64_fp8_fp8,
+        ptr_arg(out, fx.BFloat16 if nosplit else fx.Float32),
+        ptr_arg(lse, fx.Float32),
+        ptr_arg(q, fx.Int32),
+        ptr_arg(kv_buffer, fx.Int8),
+        ptr_arg(kv_indptr, fx.Int32),
+        ptr_arg(kv_page_indices, fx.Int32),
+        ptr_arg(kv_last_page_lens, fx.Int32),
+        ptr_arg(qo_indptr, fx.Int32),
+        ptr_arg(valid_split_count, fx.Int32),
+        ptr_arg(q_scale, fx.Float32),
+        ptr_arg(kv_scale, fx.Float32),
+        float(softmax_scale),
+        kv_page_indices.numel(),
+        batch,
+        num_splits,
+        nosplit,
+        stream,
+        # Layouts and dtypes are fixed by the validation above; key the device and constexpr.
+        specialization_key=(q.device.index, nosplit),
+    )
+    return out, lse
 
 
 def flydsl_mla_decode_reduce(
