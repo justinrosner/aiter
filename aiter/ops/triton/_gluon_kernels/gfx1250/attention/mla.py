@@ -2026,6 +2026,24 @@ def _mla_compute_split_fp8_pv(
 
 
 @gluon.jit
+def _mla_qk_lora_split_chunks(
+    pgm: MLAProgram, pgm_lo: MLAProgram, buffer_id, S, CHUNKS: gl.constexpr
+):
+    # LoRA QK of the hi and lo Q parts (both in LDS), one column chunk at a
+    # time: a K chunk is read once and used by both parts, then released.
+    CW: gl.constexpr = pgm.cfg.KV_LORA_RANK // CHUNKS
+    gl.amd.gfx1250.tdm.async_wait(1)
+    k_all = pgm.lds_unshuffle_kv_lora(buffer_id)
+    for c in gl.static_range(CHUNKS):
+        k = k_all.slice(c * CW, CW, dim=0).load(layout=pgm.cfg.K_DOT_LAYOUT)
+        q_hi = pgm.q_lora.slice(c * CW, CW, dim=1).load(layout=pgm.cfg.Q_DOT_LAYOUT)
+        S = gl.amd.gfx1250.wmma(q_hi, k, S)
+        q_lo = pgm_lo.q_lora.slice(c * CW, CW, dim=1).load(layout=pgm.cfg.Q_DOT_LAYOUT)
+        S = gl.amd.gfx1250.wmma(q_lo, k, S)
+    return S
+
+
+@gluon.jit
 def _mla_fold_row_halves(x, N: gl.constexpr):
     # Rows r and r + 8 of a 16-row tile are summed; both rows hold the sum.
     y = gl.sum(x.reshape([2, 8, N]), axis=0)
@@ -2182,6 +2200,7 @@ _mla_decode_fwd_kernel_repr = make_kernel_repr(
         "EARLY_PRIME",
         "SPLIT_FP8",
         "ROWSPLIT",
+        "QK_CHUNKS",
     ],
 )
 
@@ -2242,6 +2261,7 @@ def _mla_decode_fwd_kernel(
     EARLY_PRIME: gl.constexpr = 0,
     SPLIT_FP8: gl.constexpr = 0,
     ROWSPLIT: gl.constexpr = 0,
+    QK_CHUNKS: gl.constexpr = 1,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -2259,13 +2279,21 @@ def _mla_decode_fwd_kernel(
     if SPLIT_FP8:
         gl.static_assert(QUERY_DTYPE == "bf16" and KV_CACHE_DTYPE == "fp8")
         gl.static_assert(num_stages == 2)
-        gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
+        gl.static_assert(not USE_LDS_PIPELINE)
+        # Q_FROM_LDS keeps the split parts in LDS, after the EARLY_PRIME loads.
+        gl.static_assert(Q_FROM_LDS == 0 or EARLY_PRIME != 0)
         CFG_QUERY_DTYPE: gl.constexpr = "fp8"
     else:
         CFG_QUERY_DTYPE: gl.constexpr = QUERY_DTYPE
+    # QK_CHUNKS splits the LoRA QK of the split parts into column chunks, so
+    # one K chunk and one Q chunk per part are in registers at a time.
+    if QK_CHUNKS > 1:
+        gl.static_assert(SPLIT_FP8 != 0 and EARLY_PRIME != 0 and Q_FROM_LDS != 0)
+        gl.static_assert(not ROWSPLIT and KV_LORA_RANK % QK_CHUNKS == 0)
     if EARLY_PRIME:
         # Issue the first KV loads, then load Q straight into registers.
-        gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
+        gl.static_assert(not USE_LDS_PIPELINE)
+        gl.static_assert(Q_FROM_LDS == 0 or SPLIT_FP8 != 0)
         gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
     cfg = MLAConfig(
         KV_LORA_RANK,
@@ -2688,6 +2716,32 @@ def _mla_decode_fwd_kernel(
                 gl.convert_layout(q_s, gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT))
                 * qk_factor
             )[:, None]
+            if Q_FROM_LDS:
+                # The QK reads the parts from LDS, which frees their registers.
+                Q_lora = gl.allocate_shared_memory(
+                    gl.float8e4nv,
+                    [BLOCK_M, KV_LORA_RANK],
+                    cfg.Q_LORA_SHARED_LAYOUT,
+                    Q_lora,
+                )
+                Q_lora_lo = gl.allocate_shared_memory(
+                    gl.float8e4nv,
+                    [BLOCK_M, KV_LORA_RANK],
+                    cfg.Q_LORA_SHARED_LAYOUT,
+                    Q_lora_lo,
+                )
+                Q_rope = gl.allocate_shared_memory(
+                    gl.float8e4nv,
+                    [BLOCK_M, QK_ROPE_HEAD_DIM],
+                    cfg.Q_ROPE_SHARED_LAYOUT,
+                    Q_rope,
+                )
+                Q_rope_lo = gl.allocate_shared_memory(
+                    gl.float8e4nv,
+                    [BLOCK_M, QK_ROPE_HEAD_DIM],
+                    cfg.Q_ROPE_SHARED_LAYOUT,
+                    Q_rope_lo,
+                )
         pgm = pgm.with_q(Q_lora, Q_rope)
 
     if SPLIT_FP8:
@@ -2763,12 +2817,15 @@ def _mla_decode_fwd_kernel(
                 kv_lora_scales = pgm.tdm_shared_load_kv_lora_scales(
                     wait_count=2, buffer_id=buffer_id
                 ).to(e4m3_dtype, bitcast=True)
+            elif QK_CHUNKS > 1:
+                S = _mla_qk_lora_split_chunks(pgm, pgm_lo, buffer_id, S, QK_CHUNKS)
             else:
                 kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
                 kv_lora_scales = None
-            S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-            if SPLIT_FP8 and not ROWSPLIT:
-                S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
+            if QK_CHUNKS == 1:
+                S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
+                if SPLIT_FP8 and not ROWSPLIT:
+                    S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
 
             next_buffer_id = pgm.get_next_buffer_id(buffer_id)
             row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
@@ -2838,12 +2895,15 @@ def _mla_decode_fwd_kernel(
             kv_lora_scales = pgm.tdm_shared_load_kv_lora_scales(
                 wait_count=2, buffer_id=buffer_id
             ).to(e4m3_dtype, bitcast=True)
+        elif QK_CHUNKS > 1:
+            S = _mla_qk_lora_split_chunks(pgm, pgm_lo, buffer_id, S, QK_CHUNKS)
         else:
             kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
             kv_lora_scales = None
-        S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-        if SPLIT_FP8 and not ROWSPLIT:
-            S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
+        if QK_CHUNKS == 1:
+            S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
+            if SPLIT_FP8 and not ROWSPLIT:
+                S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
         if KV_CACHE_DTYPE == "nvfp4":
             k_rope = pgm.tdm_shared_load_k_rope(1, buffer_id)
             k_rope_scales = pgm.tdm_shared_load_k_rope_scales(

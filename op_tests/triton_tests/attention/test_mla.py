@@ -930,6 +930,45 @@ def test_mla_decode_fwd_unshuffled_tuned_h64(
 
 
 @pytest.mark.parametrize(
+    "batch_size, max_seqlen_kv, wrapper_max_seqlen_kv",
+    [
+        # TP2 (DCP2) shapes: the SPLIT_FP8 + Q_FROM_LDS + QK_CHUNKS entries.
+        (32, 16400, None),
+        (8, 65500, None),
+        (10, 131000, None),
+        # Batch and KV next to the entries: the empty entries apply.
+        (7, 65500, None),
+        (9, 65500, None),
+        (8, 131000, None),
+        # sglang gives max_seqlen_kv = 0 for each decode step.
+        (8, 65500, 0),
+        (32, 16400, 0),
+    ],
+)
+@torch.inference_mode()
+def test_mla_decode_fwd_unshuffled_tuned_h64_bf16(
+    batch_size, max_seqlen_kv, wrapper_max_seqlen_kv
+):
+    """TP2 decode (H64, bf16 query, fp8 KV) on the unshuffled path with the
+    tuned table. The output must match the PyTorch reference."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("unshuffled LDS pipeline requires gfx1250")
+    if not _has_tuned_mla_decode_table():
+        pytest.skip("no tuned MLA decode table for this CU count")
+
+    _, ref_args = _run_tuned_unshuffled_decode(
+        64,
+        batch_size,
+        max_seqlen_kv,
+        fp8_query=False,
+        wrapper_max_seqlen_kv=wrapper_max_seqlen_kv,
+    )
+    _check_tuned_unshuffled_output(
+        ref_args, f"mla_decode_fwd tuned H64 bf16 output, B={batch_size}"
+    )
+
+
+@pytest.mark.parametrize(
     "num_query_heads, batch_size, max_seqlen_kv",
     [
         (8, 1, 9216),

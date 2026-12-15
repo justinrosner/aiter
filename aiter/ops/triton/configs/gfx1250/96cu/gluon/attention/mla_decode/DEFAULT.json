@@ -421,6 +421,49 @@
         "num_warps": 1,
         "waves_per_eu": 1
       },
+      "H_LEQ_32": {},
+      "H_LEQ_64.B_LEQ_7": {},
+      "H_LEQ_64.B_LEQ_8.KV_LEQ_65536": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 2,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 1,
+        "waves_per_eu": 2,
+        "PARTIAL_BF16": 1,
+        "SPLIT_FP8": 1,
+        "EARLY_PRIME": 1,
+        "QK_CHUNKS": 8,
+        "NPOT_SPLITS": 24
+      },
+      "H_LEQ_64.B_LEQ_9": {},
+      "H_LEQ_64.B_LEQ_10.KV_LEQ_131072": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 2,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 1,
+        "waves_per_eu": 2,
+        "PARTIAL_BF16": 1,
+        "SPLIT_FP8": 1,
+        "EARLY_PRIME": 1,
+        "QK_CHUNKS": 8,
+        "NPOT_SPLITS": 19
+      },
+      "H_LEQ_64.B_LEQ_31": {},
+      "H_LEQ_64.B_LEQ_32.KV_LEQ_32768": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 2,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 1,
+        "waves_per_eu": 2,
+        "PARTIAL_BF16": 1,
+        "SPLIT_FP8": 1,
+        "EARLY_PRIME": 1,
+        "QK_CHUNKS": 8,
+        "NPOT_SPLITS": 6
+      },
       "any": {}
     }
   }
