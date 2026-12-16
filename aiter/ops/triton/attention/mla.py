@@ -374,8 +374,19 @@ def mla_decode_fwd(
     out_scale=None,
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
+    page_segmented_kv_cache: bool = False,
 ):
+    """Run paged MLA decode attention with Triton or gfx1250 Gluon kernels.
+
+    Supports standard unshuffled KV pages, shuffled KV pages, and gfx1250
+    page-segmented FP8 KV pages (contiguous LoRA rows followed by contiguous
+    RoPE rows inside each 64-token page). Writes attention output to ``out``,
+    or returns segment partials when ``skip_reduce`` is True and split-KV runs.
+    """
     assert causal, "Only causal attention is supported"
+    assert not (
+        shuffled_kv_cache and page_segmented_kv_cache
+    ), "shuffled_kv_cache and page_segmented_kv_cache are mutually exclusive"
     q_dtype = q.dtype
     kv_buffer_dtype = kv_buffer.dtype
     total_num_tokens, num_query_heads, qk_head_dim = q.shape
@@ -526,6 +537,19 @@ def mla_decode_fwd(
         )
         <= 256 * 1024
     )
+    if page_segmented_kv_cache:
+        assert (
+            use_pipelined_unshuffled
+            and KV_CACHE_DTYPE == "fp8"
+            and num_kv_heads == 1
+            and (block_size, kv_lora_rank, qk_rope_head_dim) == (64, 512, 64)
+            and kv_buffer.stride(1) == kv_lora_rank + qk_rope_head_dim
+            and num_blocks * (block_size * (kv_lora_rank + qk_rope_head_dim) // qk_rope_head_dim)
+            < 2**31
+        ), (
+            "page_segmented_kv_cache requires gfx1250 one-token decode with "
+            "contiguous FP8 page64 KV cache (num_kv_heads=1, rank=512, rope=64)"
+        )
     partial_bf16 = False
     if use_pipelined_unshuffled:
         tuned = _tuned_decode_config(
@@ -537,10 +561,10 @@ def mla_decode_fwd(
             max_seqlen_kv,
         )
         # The tuned table is keyed on H, B and KV only. NPOT_SPLITS (a split
-        # count), PARTIAL_BF16, XCHG_MODE, EARLY_PRIME, SPLIT_FP8, ROWSPLIT and
-        # QK_CHUNKS were measured for page64, rank 512 and RoPE 64, and
-        # XCHG_MODE=1 needs a 64-token tile. Other geometries keep
-        # NUM_SEGMENTS_PER_SEQ and the current path.
+        # count), PARTIAL_BF16, XCHG_MODE, EARLY_PRIME, SPLIT_FP8, ROWSPLIT,
+        # QK_CHUNKS, PAIR_TILE and ASYM_SPLIT_WEIGHT were measured for page64,
+        # rank 512 and RoPE 64, and XCHG_MODE=1 needs a 64-token tile. Other
+        # geometries keep NUM_SEGMENTS_PER_SEQ and the current path.
         npot_splits = tuned.pop("NPOT_SPLITS", 0)
         partial_bf16 = bool(tuned.pop("PARTIAL_BF16", False))
         if (block_size, kv_lora_rank, qk_rope_head_dim) != (64, 512, 64):
@@ -550,6 +574,8 @@ def mla_decode_fwd(
                 "SPLIT_FP8",
                 "ROWSPLIT",
                 "QK_CHUNKS",
+                "PAIR_TILE",
+                "ASYM_SPLIT_WEIGHT",
             ):
                 tuned.pop(key, None)
             npot_splits, partial_bf16 = 0, False
@@ -595,6 +621,19 @@ def mla_decode_fwd(
             and tuned.get("num_stages", attn_config["num_stages"]) == 2
         ):
             tuned.pop("ROWSPLIT")
+        # PAIR_TILE fuses two 64-token FP8 pages per ring step on a 4-stage LoRA
+        # / 3-stage RoPE ring with 4 warps and 64-head tiles.
+        if tuned.get("PAIR_TILE") and not (
+            QUERY_DTYPE == "fp8"
+            and KV_CACHE_DTYPE == "fp8"
+            and BLOCK_M == 64
+            and tuned.get("num_warps", attn_config["num_warps"]) == 4
+            and tuned.get("num_stages", attn_config["num_stages"]) == 4
+            and tuned.get("EARLY_PRIME")
+            and tuned.get("XCHG_MODE") == 1
+            and not tuned.get("Q_FROM_LDS", attn_config.get("Q_FROM_LDS", False))
+        ):
+            tuned.pop("PAIR_TILE")
         if "NUM_SEGMENTS_PER_SEQ" in tuned:
             # NPOT_SPLITS keeps its count. Else use a power of 2.
             # The reduce kernel pads its segment aranges to a power of 2.
@@ -621,6 +660,10 @@ def mla_decode_fwd(
             )
             <= 256 * 1024
         ), f"tuned config {tuned} exceeds the pipelined kernel's LDS budget"
+        if page_segmented_kv_cache:
+            attn_config["PAGE_SEGMENTED_KV"] = True
+        if attn_config.get("ASYM_SPLIT_WEIGHT"):
+            attn_config["CU_COUNT"] = cu_count
         selected_num_segments = attn_config["NUM_SEGMENTS_PER_SEQ"]
     NUM_SEGMENTS = 1 if use_lds_pipeline else selected_num_segments
     if NUM_SEGMENTS > 1:

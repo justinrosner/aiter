@@ -763,6 +763,19 @@ def test_mla_decode_fwd_unshuffled_pipeline_ring_wraparound(
     )
 
 
+def _pack_page_segmented_kv(kv_buffer, kv_lora_rank):
+    """Repack [num_blocks, block_size, 1, D] KV pages so each page stores
+    contiguous LoRA rows followed by contiguous RoPE rows."""
+    num_blocks, block_size, num_kv_heads, head_dim = kv_buffer.shape
+    assert num_kv_heads == 1
+    flat = kv_buffer.squeeze(2)
+    lora = flat[:, :, :kv_lora_rank].reshape(num_blocks, -1)
+    rope = flat[:, :, kv_lora_rank:].reshape(num_blocks, -1)
+    return torch.cat([lora, rope], dim=1).reshape(
+        num_blocks, block_size, num_kv_heads, head_dim
+    )
+
+
 def _run_tuned_unshuffled_decode(
     num_query_heads,
     batch_size,
@@ -772,6 +785,8 @@ def _run_tuned_unshuffled_decode(
     fp8_query=True,
     skip_reduce=False,
     wrapper_max_seqlen_kv=None,
+    page_segmented_kv_cache=False,
+    custom_lengths=None,
 ):
     """Runs mla_decode_fwd on the unshuffled path. Returns (result, ref_args).
     wrapper_max_seqlen_kv, if set, is the max_seqlen_kv that the wrapper gets.
@@ -780,11 +795,15 @@ def _run_tuned_unshuffled_decode(
     qk_head_dim = kv_lora_rank + qk_rope_head_dim
     torch.manual_seed(0)
     num_pages = (max_seqlen_kv + block_size - 1) // block_size
-    # Full-length sequences cover every segment; short ones cover tails.
-    lengths = [max_seqlen_kv, max_seqlen_kv - 37][:batch_size]
-    lengths += torch.randint(
-        1, 4 * block_size, (batch_size - len(lengths),), device="cuda"
-    ).tolist()
+    if custom_lengths is not None:
+        lengths = list(custom_lengths)
+        assert len(lengths) == batch_size
+    else:
+        # Full-length sequences cover every segment; short ones cover tails.
+        lengths = [max_seqlen_kv, max_seqlen_kv - 37][:batch_size]
+        lengths += torch.randint(
+            1, 4 * block_size, (batch_size - len(lengths),), device="cuda"
+        ).tolist()
     seq_lens_kv = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     cu_seqlens_q = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
     # Logical pages may reuse physical pages; the oracle follows the same table.
@@ -795,6 +814,11 @@ def _run_tuned_unshuffled_decode(
     kv_buffer = torch.randn(
         (num_blocks, block_size, 1, qk_head_dim), dtype=torch.bfloat16, device="cuda"
     ).to(e4m3_dtype)
+    kv_input = (
+        _pack_page_segmented_kv(kv_buffer, kv_lora_rank)
+        if page_segmented_kv_cache
+        else kv_buffer
+    )
     query = torch.randn(
         (batch_size, num_query_heads, qk_head_dim), dtype=torch.bfloat16, device="cuda"
     )
@@ -808,7 +832,7 @@ def _run_tuned_unshuffled_decode(
     )
     result = mla_decode_fwd(
         q=query,
-        kv_buffer=kv_buffer,
+        kv_buffer=kv_input,
         out=output,
         cu_seqlens_q=cu_seqlens_q,
         seqused_k=seq_lens_kv,
@@ -824,6 +848,7 @@ def _run_tuned_unshuffled_decode(
         kv_descale=kv_descale,
         shuffled_kv_cache=False,
         skip_reduce=skip_reduce,
+        page_segmented_kv_cache=page_segmented_kv_cache,
     )
     ref_args = (query, kv_buffer, cu_seqlens_q, seq_lens_kv, block_tables)
     ref_args += (kv_lora_rank, qk_head_dim**-0.5, q_descale, kv_descale, output)
@@ -965,6 +990,63 @@ def test_mla_decode_fwd_unshuffled_tuned_h64_bf16(
     )
     _check_tuned_unshuffled_output(
         ref_args, f"mla_decode_fwd tuned H64 bf16 output, B={batch_size}"
+    )
+
+
+@pytest.mark.parametrize(
+    "batch_size, max_seqlen_kv, wrapper_max_seqlen_kv, page_segmented, skip_reduce, custom_lengths",
+    [
+        # TP2 (DCP2) FP8-Q shapes on standard and page-segmented KV cache.
+        (32, 16400, None, False, False, None),
+        (8, 65500, None, False, False, None),
+        (10, 131000, None, False, False, None),
+        (32, 16400, None, True, False, None),
+        (8, 65500, None, True, False, None),
+        (10, 131000, None, True, False, None),
+        # Neighboring empty buckets (including page-segmented fallback).
+        (7, 65500, None, True, False, None),
+        (9, 65500, None, False, False, None),
+        (8, 131000, None, False, False, None),
+        # Graph-capture unknown max_seqlen_kv = 0 and skip_reduce with asym split.
+        (8, 65500, 0, True, False, None),
+        (32, 16400, 0, True, False, None),
+        (8, 65500, None, True, True, None),
+        # Short tails and act_segments < num_segments (97 tiles across 24 splits).
+        (8, 65500, None, True, False, [6208, 1, 63, 64, 65, 128, 129, 256]),
+    ],
+)
+@torch.inference_mode()
+def test_mla_decode_fwd_unshuffled_tuned_h64_fp8_tp2(
+    batch_size,
+    max_seqlen_kv,
+    wrapper_max_seqlen_kv,
+    page_segmented,
+    skip_reduce,
+    custom_lengths,
+):
+    """TP2 decode (H64, FP8 query, FP8 KV) with PAIR_TILE, ASYM_SPLIT_WEIGHT,
+    and optional page-segmented KV layout."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("unshuffled LDS pipeline requires gfx1250")
+    if not _has_tuned_mla_decode_table():
+        pytest.skip("no tuned MLA decode table for this CU count")
+
+    result, ref_args = _run_tuned_unshuffled_decode(
+        64,
+        batch_size,
+        max_seqlen_kv,
+        fp8_query=True,
+        skip_reduce=skip_reduce,
+        wrapper_max_seqlen_kv=wrapper_max_seqlen_kv,
+        page_segmented_kv_cache=page_segmented,
+        custom_lengths=custom_lengths,
+    )
+    if skip_reduce:
+        output = ref_args[-1]
+        output.copy_(_reduce_partials(*result, ref_args[3], 64, 512))
+    _check_tuned_unshuffled_output(
+        ref_args,
+        f"mla_decode_fwd tuned H64 fp8 TP2 output, B={batch_size} seg={page_segmented}",
     )
 
 

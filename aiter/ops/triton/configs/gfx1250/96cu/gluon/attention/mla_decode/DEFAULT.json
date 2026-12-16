@@ -8,6 +8,36 @@
   "pipelined_unshuffled": {
     "fp8_fp8": {
       "H_LEQ_32": {},
+      "H_LEQ_64.B_LEQ_7": {},
+      "H_LEQ_64.B_LEQ_8.KV_LEQ_65536": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 4,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 0,
+        "waves_per_eu": 2,
+        "NPOT_SPLITS": 24,
+        "PARTIAL_BF16": 1,
+        "XCHG_MODE": 1,
+        "EARLY_PRIME": 1,
+        "PAIR_TILE": 1,
+        "ASYM_SPLIT_WEIGHT": 113
+      },
+      "H_LEQ_64.B_LEQ_9": {},
+      "H_LEQ_64.B_LEQ_10.KV_LEQ_131072": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 4,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 0,
+        "waves_per_eu": 2,
+        "NPOT_SPLITS": 19,
+        "PARTIAL_BF16": 1,
+        "XCHG_MODE": 1,
+        "EARLY_PRIME": 1,
+        "PAIR_TILE": 1,
+        "ASYM_SPLIT_WEIGHT": 113
+      },
       "H_LEQ_64.B_LEQ_14": {},
       "H_LEQ_64.B_LEQ_15.KV_LEQ_131072": {},
       "H_LEQ_64.B_LEQ_15.KV_LEQ_262144": {
@@ -38,6 +68,20 @@
       },
       "H_LEQ_64.B_LEQ_31": {},
       "H_LEQ_64.B_LEQ_32.KV_LEQ_16384": {},
+      "H_LEQ_64.B_LEQ_32.KV_LEQ_32768": {
+        "BLOCK_M": 64,
+        "num_warps": 4,
+        "num_stages": 4,
+        "TDM_PARTIAL_STORE": 1,
+        "Q_FROM_LDS": 0,
+        "waves_per_eu": 2,
+        "NPOT_SPLITS": 6,
+        "PARTIAL_BF16": 1,
+        "XCHG_MODE": 1,
+        "EARLY_PRIME": 1,
+        "PAIR_TILE": 1,
+        "ASYM_SPLIT_WEIGHT": 113
+      },
       "H_LEQ_64.B_LEQ_32.KV_LEQ_131072": {
         "BLOCK_M": 64,
         "num_warps": 4,
